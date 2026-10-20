@@ -10,12 +10,15 @@ their own URLs and commit each report's SHA-256. Validators fetch the raw bytes,
 verify both hashes, deterministically ground two verbatim quotes, and compute a
 bottom-k shingle sketch of the report with every shingle that also occurs in
 the claim source removed (quoting the claim is not copying a witness). Reports
-whose same-stance sketch overlap reaches a fixed threshold are merged into one
-cluster, so mirrored or lightly edited copies served from different hostnames
-count once. A model only picks one rung of an ordered stance ladder; the
+whose same-stance sketch overlap reaches a fixed threshold are linked, and the
+clusters are the CONNECTED COMPONENTS of that link graph (transitive closure):
+a report that overlaps several existing clusters merges all of them, and a
+family of copies A~C~B counts once even when A and B never overlap directly.
+Clusters are recomputed from the stored sketches on every report and again at
+finalize, so the result never depends on arrival order. A model only picks one rung of an ordered stance ladder; the
 verdict is derived by code from cluster counts. Dissent is never collapsed away.
 
-Reuse: _shingle_set / _bottom_k / _overlap_bps / _assign_cluster are pure,
+Reuse: _shingle_set / _bottom_k / _overlap_bps / _components are pure,
 integer-only helpers any contract that counts "independent" attestations can lift.
 
 NONDET PATTERN (project audit, all ten items): positional run_nondet_unsafe;
@@ -227,16 +230,34 @@ def _overlap_bps(a, b) -> int:
     return shared * 10000 // len(window)
 
 
-def _assign_cluster(new_sketch, new_stance, prior) -> int:
-    """prior: list of (index, stance, cluster, sketch). Same-stance echo -> that cluster, else new."""
-    best = -1
-    for idx, stance, cluster, sk in prior:
-        if stance != new_stance:
+def _components(items) -> list:
+    """items: list of (stance, sketch). Returns one label per item: -1 for neutral stance, otherwise
+    the smallest item index in its connected component, where two same-stance items are linked when
+    their sketch overlap reaches _ECHO_THRESHOLD_BPS. Transitive and order-independent: an item that
+    links two clusters merges them. Integer-only, pure."""
+    n = len(items)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n):
+        if items[i][0] == "neutral":
             continue
-        if _overlap_bps(new_sketch, sk) >= _ECHO_THRESHOLD_BPS:
-            if best == -1 or cluster < best:
-                best = cluster
-    return best
+        for j in range(i + 1, n):
+            if items[j][0] != items[i][0]:
+                continue
+            if _overlap_bps(items[i][1], items[j][1]) >= _ECHO_THRESHOLD_BPS:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    if ri < rj:
+                        parent[rj] = ri
+                    else:
+                        parent[ri] = rj
+    return [-1 if items[i][0] == "neutral" else find(i) for i in range(n)]
 
 
 def _stance_for(rung) -> str:
@@ -401,6 +422,28 @@ class EchoQuorum(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] Unknown claim")
         return self.claims[cid]
 
+    def _recluster(self, cid, n, extra=None) -> list:
+        """Recompute connected components over the n stored reports (plus an optional not-yet-stored
+        (stance, sketch) item), write corrected cluster/echo back to every stored report, and return
+        the labels. Deterministic, no nondet."""
+        items = []
+        for i in range(n):
+            r = self.reports[cid + ":" + str(i)]
+            items.append((str(r.stance), _sketch_from(str(r.sketch))))
+        if extra is not None:
+            items.append(extra)
+        labels = _components(items)
+        for i in range(n):
+            key = cid + ":" + str(i)
+            r = self.reports[key]
+            want_cluster = labels[i] if labels[i] >= 0 else 0
+            want_echo = labels[i] >= 0 and labels[i] != i
+            if int(r.cluster) != want_cluster or bool(r.echo) != want_echo:
+                r.cluster = u256(want_cluster)
+                r.echo = want_echo
+                self.reports[key] = r
+        return labels
+
     @gl.public.write
     def open_claim(self, claim_id: str, claim_text: str, source_url: str, source_sha256: str,
                    quorum: u256, window_seconds: u256) -> str:
@@ -508,18 +551,9 @@ class EchoQuorum(gl.Contract):
         stance = _stance_for(rung)
         sketch = _sketch_from(res["sketch"])
         n = int(claim.report_count)
-        prior = []
-        for i in range(n):
-            r = self.reports[cid + ":" + str(i)]
-            prior.append((int(r.index), str(r.stance), int(r.cluster), _sketch_from(str(r.sketch))))
-        cluster = -1
-        echo = False
-        if stance != "neutral":
-            cluster = _assign_cluster(sketch, stance, prior)
-            if cluster == -1:
-                cluster = n
-            else:
-                echo = True
+        labels = self._recluster(cid, n, (stance, sketch))
+        cluster = labels[n]
+        echo = cluster != -1 and cluster != n
         self.reports[cid + ":" + str(n)] = Report(
             claim_id=cid, index=u256(n), reporter=gl.message.sender_address, report_url=url,
             report_origin=origin, report_hash=digest, rung=rung, stance=stance,
@@ -540,13 +574,15 @@ class EchoQuorum(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] Claim already finalized")
         if _now_epoch_seconds() < int(claim.closes_at):
             raise gl.vm.UserError("[EXPECTED] Review window is still open")
+        n = int(claim.report_count)
+        labels = self._recluster(claim.claim_id, n)
         sup, ref = set(), set()
-        for i in range(int(claim.report_count)):
+        for i in range(n):
             r = self.reports[claim.claim_id + ":" + str(i)]
             if r.stance == "support":
-                sup.add(int(r.cluster))
+                sup.add(labels[i])
             elif r.stance == "refute":
-                ref.add(int(r.cluster))
+                ref.add(labels[i])
         verdict = _derive_verdict(len(sup), len(ref), int(claim.quorum))
         claim.support_clusters = u256(len(sup))
         claim.refute_clusters = u256(len(ref))
@@ -577,7 +613,7 @@ class EchoQuorum(gl.Contract):
         return json.dumps({
             "claim_id": r.claim_id, "index": int(r.index), "reporter": _addr_key(r.reporter),
             "report_url": r.report_url, "report_hash": r.report_hash, "rung": r.rung,
-            "stance": r.stance, "cluster": int(r.cluster), "echo": bool(r.echo),
+            "stance": r.stance, "cluster": (int(r.cluster) if r.stance != "neutral" else -1), "echo": bool(r.echo),
             "original_shingles": int(r.original_shingles),
         })
 
