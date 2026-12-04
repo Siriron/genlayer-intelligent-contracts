@@ -19,6 +19,11 @@ texts. Every consequence is plain integer code.
   (graph colouring by exhaustive search, at most 8 duties) and an optimal split.
 * certify() re-checks the finished assignment and stores a certificate with the
   minimum staffing, slack, coverage and a hash of the matrix and assignment.
+* A certificate is only as fresh as the state it hashed. assess_pair(), assign() and
+  release() all clear the stored hash, and get_certificate() additionally recomputes
+  the hash from the live matrix and assignment, so valid=true always means "this
+  certificate describes the organisation as it stands now". A stale one is reported
+  with valid=false, stale=true and the current minimum for comparison.
 
 Deliberate gaps: duty texts are the organisation's own words (the contract judges
 them, it does not verify they describe real jobs), a decided pair is final, only
@@ -149,6 +154,13 @@ def _min_partition(n, adj):
     return n, [[v] for v in range(n)]
 
 
+_REL_LETTER = {"": "-", "CONFLICT": "C", "COMPATIBLE": "K", "UNCERTAIN": "U"}
+
+
+def _cert_hash(graph_digest, matrix, assignment) -> str:
+    return Keccak256(json.dumps([str(graph_digest), matrix, assignment], sort_keys=True).encode()).hexdigest()
+
+
 @allow_storage
 @dataclass
 class Duty:
@@ -210,6 +222,17 @@ class DutyDivide(gl.Contract):
                 held.setdefault(h, []).append(i)
         return held
 
+    def _matrix_and_assignment(self, org_id, n):
+        letters = []
+        decided = 0
+        for i in range(n):
+            for j in range(i + 1, n):
+                rel = self._relation(org_id, i, j)
+                decided += 1 if rel != "" else 0
+                letters.append(_REL_LETTER[rel])
+        assignment = {str(i): str(self.duties[_duty_key(int(org_id), i)].holder) for i in range(n)}
+        return "".join(letters), assignment, decided
+
     # ------------------------------------------------------------ writes
 
     @gl.public.write
@@ -270,6 +293,9 @@ class DutyDivide(gl.Contract):
         da, db = self.duties[_duty_key(int(org_id), lo)], self.duties[_duty_key(int(org_id), hi)]
         rel = _consensus_pair(str(da.label), str(da.text), str(db.label), str(db.text))
         self.pairs[key] = rel
+        if org.certificate_hash != "":
+            org.certificate_hash = ""
+            self.orgs[org_id] = org
         return json.dumps({"org_id": int(org_id), "i": lo, "j": hi, "relation": rel})
 
     @gl.public.write
@@ -321,18 +347,9 @@ class DutyDivide(gl.Contract):
                     _require(self._relation(org_id, duty_ids[x], duty_ids[y]) == "COMPATIBLE",
                              "a holder has duties that are not proven compatible")
         k, _groups = _min_partition(n, self._adjacency(org_id, n))
-        letters = []
-        decided = 0
-        for i in range(n):
-            for j in range(i + 1, n):
-                rel = self._relation(org_id, i, j)
-                decided += 1 if rel != "" else 0
-                letters.append({"": "-", "CONFLICT": "C", "COMPATIBLE": "K", "UNCERTAIN": "U"}[rel])
+        matrix, assignment, decided = self._matrix_and_assignment(org_id, n)
         total = n * (n - 1) // 2
-        assignment = {str(i): str(self.duties[_duty_key(int(org_id), i)].holder) for i in range(n)}
-        matrix = "".join(letters)
-        chash = Keccak256(json.dumps([str(org.graph_digest), matrix, assignment], sort_keys=True).encode()
-                          ).hexdigest()
+        chash = _cert_hash(org.graph_digest, matrix, assignment)
         cert = {"org_id": int(org_id), "graph_digest": str(org.graph_digest), "matrix": matrix,
                 "assignment": assignment, "holders_used": len(held), "min_holders": k,
                 "slack": len(held) - k, "pairs_decided": decided, "pairs_total": total,
@@ -404,6 +421,17 @@ class DutyDivide(gl.Contract):
     def get_certificate(self, org_id: u256) -> str:
         _require(org_id in self.orgs, "unknown org")
         o = self.orgs[org_id]
-        valid = o.certificate_hash != "" and org_id in self.certificates
-        cert = json.loads(self.certificates[org_id]) if org_id in self.certificates else {}
-        return json.dumps({"valid": valid, "certificate": cert})
+        if org_id not in self.certificates:
+            return json.dumps({"valid": False, "stale": False, "certificate": {}})
+        cert = json.loads(self.certificates[org_id])
+        n = int(o.duty_count)
+        matrix, assignment, _decided = self._matrix_and_assignment(org_id, n)
+        current = _cert_hash(o.graph_digest, matrix, assignment)
+        valid = o.certificate_hash != "" and o.certificate_hash == cert.get("certificate_hash") \
+            and current == cert.get("certificate_hash")
+        out = {"valid": valid, "stale": not valid, "certificate": cert}
+        if not valid:
+            k, _g = _min_partition(n, self._adjacency(org_id, n))
+            out["current_min_holders"] = k
+            out["current_matrix"] = matrix
+        return json.dumps(out)
